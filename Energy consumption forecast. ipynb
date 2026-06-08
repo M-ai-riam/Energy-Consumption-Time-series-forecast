@@ -1,0 +1,125 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# Model Libraries
+from statsmodels.tsa.arima.model import ARIMA
+from prophet import Prophet
+from xgboost import XGBRegressor
+from sklearn.metrics import mean_squared_error
+
+
+print("--- Step 1: Loading and Preprocessing Your CSV Data ---")
+
+file_name = "household_power_consumption.csv"
+df = pd.read_csv(file_name, na_values=['?'], low_memory=False)
+
+# Combine 'Date' and 'Time' columns into a single Datetime column
+df['Datetime'] = pd.to_datetime(df['Date'] + ' ' + df['Time'], format='%d/%m/%Y %H:%M:%S')
+df.drop(columns=['Date', 'Time'], inplace=True)
+df.dropna(subset=['Global_active_power'], inplace=True)
+df['Global_active_power'] = pd.to_numeric(df['Global_active_power'], errors='coerce')
+
+df.set_index('Datetime', inplace=True)
+df.sort_index(inplace=True)
+
+
+
+print("--- Step 2: Resampling Data & Engineering Features ---")
+
+# FIX: Resample to Hourly ('h') instead of Daily ('D') because the data is only 2 days long
+df_hourly = df[['Global_active_power']].resample('h').mean()
+df_hourly.dropna(inplace=True)
+
+# Extract hourly time-based features
+df_hourly['hour'] = df_hourly.index.hour
+df_hourly['dayofweek'] = df_hourly.index.dayofweek
+df_hourly['is_weekend'] = df_hourly['dayofweek'].isin([5, 6]).astype(int)
+
+print(f"Resampled Hourly Data Preview (Total rows: {len(df_hourly)}):")
+print(df_hourly.head(), "\n")
+
+
+# Forecast the next 6 hours instead of days so the test size matches our small file
+test_hours = 6
+train_size = len(df_hourly) - test_hours
+
+train = df_hourly.iloc[:train_size]
+test = df_hourly.iloc[train_size:]
+
+predictions = pd.DataFrame(index=test.index)
+predictions['Actual'] = test['Global_active_power']
+
+
+
+print("--- Step 4: Training Models and Forecasting ---")
+
+# MODEL 1: ARIMA
+print("Running ARIMA...")
+arima_model = ARIMA(train['Global_active_power'], order=(1, 1, 0))
+arima_result = arima_model.fit()
+predictions['ARIMA'] = arima_result.forecast(steps=len(test))
+
+# MODEL 2: PROPHET 
+print("Running Prophet...")
+prophet_train = train.reset_index().rename(columns={'Datetime': 'ds', 'Global_active_power': 'y'})
+# FIX: Turn daily seasonality on and weekly off since we are working with hours now
+prophet_model = Prophet(yearly_seasonality=False, weekly_seasonality=False, daily_seasonality=True)
+
+prophet_model.fit(prophet_train, algorithm='Newton')
+
+#Make future dataframe in hours ('h')
+prophet_future = prophet_model.make_future_dataframe(periods=len(test), freq='h')
+prophet_forecast = prophet_model.predict(prophet_future)
+
+prophet_forecast.set_index('ds', inplace=True)
+predictions['Prophet'] = prophet_forecast.loc[test.index, 'yhat'].values
+
+# MODEL 3: XGBOOST 
+print("Running XGBoost...")
+# Use our updated hourly features
+features = ['hour', 'dayofweek', 'is_weekend']
+X_train = train[features]
+y_train = train['Global_active_power']
+X_test = test[features]
+
+xgb_model = XGBRegressor(n_estimators=50, max_depth=3, learning_rate=0.1, random_state=42)
+xgb_model.fit(X_train, y_train)
+predictions['XGBoost'] = xgb_model.predict(X_test)
+
+print("Forecasting Complete!\n")
+
+
+
+print("--- Step 5: Performance Evaluation ---")
+
+def calculate_rmse(actual, predicted):
+    return np.sqrt(mean_squared_error(actual, predicted))
+
+rmse_arima = calculate_rmse(predictions['Actual'], predictions['ARIMA'])
+rmse_prophet = calculate_rmse(predictions['Actual'], predictions['Prophet'])
+rmse_xgb = calculate_rmse(predictions['Actual'], predictions['XGBoost'])
+
+print(f"ARIMA RMSE:   {rmse_arima:.4f}")
+print(f"Prophet RMSE: {rmse_prophet:.4f}")
+print(f"XGBoost RMSE: {rmse_xgb:.4f}\n")
+
+
+
+print("--- Step 6: Plotting Final Results ---")
+plt.figure(figsize=(12, 6))
+
+plt.plot(predictions.index, predictions['Actual'], label='Actual Usage', color='black', marker='o', linewidth=2)
+plt.plot(predictions.index, predictions['ARIMA'], label='ARIMA Forecast', linestyle='--', marker='s')
+plt.plot(predictions.index, predictions['Prophet'], label='Prophet Forecast', linestyle='--', marker='^')
+plt.plot(predictions.index, predictions['XGBoost'], label='XGBoost Forecast', linestyle='--', marker='x')
+
+plt.title("Household Power Consumption: Hourly Forecast Comparison", fontsize=14)
+plt.xlabel("Datetime", fontsize=12)
+plt.ylabel("Global Active Power Average (kW)", fontsize=12)
+plt.grid(True, linestyle=':', alpha=0.6)
+plt.legend(fontsize=11)
+plt.xticks(rotation=45)
+plt.tight_layout()
+
+plt.show()
